@@ -1,11 +1,15 @@
 // Runs on GitHub Actions: reads products + variant stock from WooCommerce and writes site/stock.json.
-// Needs secrets WC_SITE (https://store.com), WC_KEY and WC_SECRET (a READ-only WooCommerce REST API key).
+// Needs WC_SITE (store address) and secret WOOCOMMERCE = "ck_...:cs_..." (a READ-only WooCommerce REST API key).
 import { writeFileSync, mkdirSync } from 'node:fs';
 
 const SITE = (process.env.WC_SITE || '').replace(/\/+$/, '');
-const AUTH = 'Basic ' + Buffer.from(`${process.env.WC_KEY}:${process.env.WC_SECRET}`).toString('base64');
+const [KEY, SECRET] = (process.env.WOOCOMMERCE || '').trim().split(/\s*[:\s]\s*/);
+const AUTH = 'Basic ' + Buffer.from(`${KEY}:${SECRET}`).toString('base64');
 const OUT = process.argv[2] || 'site/stock.json';
-if (!SITE || !process.env.WC_KEY) { console.error('Missing WC_SITE / WC_KEY / WC_SECRET secrets'); process.exit(1); }
+if (!SITE || !/^ck_/.test(KEY || '') || !/^cs_/.test(SECRET || '')) {
+  console.error('Secret WOOCOMMERCE must be the consumer key and secret as  ck_xxx:cs_xxx  (got ' + (KEY ? KEY.slice(0, 3) + '…' : 'nothing') + (SECRET ? ' + ' + SECRET.slice(0, 3) + '…' : ', no second part') + ')');
+  process.exit(1);
+}
 
 const unent = s => String(s || '').replace(/&amp;/g, '&').replace(/&#0?39;|&#8217;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#8211;/g, '–');
 

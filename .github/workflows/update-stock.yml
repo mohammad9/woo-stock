@@ -29,9 +29,8 @@ jobs:
           node-version: 20
       - name: Fetch stock from WooCommerce
         env:
-          WC_SITE: ${{ secrets.WC_SITE }}
-          WC_KEY: ${{ secrets.WC_KEY }}
-          WC_SECRET: ${{ secrets.WC_SECRET }}
+          WC_SITE: https://qitaa.space
+          WOOCOMMERCE: ${{ secrets.WOOCOMMERCE }}
         run: |
           mkdir -p site
           cp index.html site/
