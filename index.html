@@ -18,9 +18,6 @@
   label.chk { display: flex; gap: 5px; align-items: center; font-size: 14px; color: var(--mute); }
   #status { font-size: 13px; color: var(--mute); margin-top: 6px; min-height: 1em; }
   #status.err { color: var(--out); }
-  details#settings { max-width: 1100px; margin: 12px auto 0; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
-  details#settings summary { cursor: pointer; font-weight: 600; }
-  .grid-set { display: grid; gap: 8px; margin-top: 10px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
   .hint { font-size: 13px; color: var(--mute); }
   main { max-width: 1100px; margin: 0 auto; padding: 12px; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: flex; gap: 12px; }
@@ -56,17 +53,6 @@
   <div id="status"></div>
 </header>
 
-<details id="settings">
-  <summary>Store connection</summary>
-  <div class="grid-set">
-    <input id="site" placeholder="https://yourstore.com">
-    <input id="user" placeholder="WordPress username">
-    <input id="pass" type="password" placeholder="Application password">
-    <button id="save">Save &amp; load</button>
-  </div>
-  <p class="hint">Saved only in this browser. Same login as the SHEIN Order Import page (WordPress → Users → Profile → Application Passwords).</p>
-</details>
-
 <main id="list"></main>
 <div id="zoom"><img alt=""></div>
 
@@ -76,8 +62,7 @@ const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '
 const unent = s => { const d = document.createElement('textarea'); d.innerHTML = s || ''; return d.value; };
 const LOW = 2;   // 1–2 pieces shows as "low"
 
-let cfg = {};
-try { cfg = JSON.parse(localStorage.getItem('qpa_cfg') || '{}'); } catch {}
+let site = '';   // store address, from stock.json
 let products = [];   // [{ id, name, sku, link, img, cats:[id], total, vars:[{label, qty, inStock}] }]
 let categories = [];
 
@@ -87,37 +72,7 @@ $('hideOut').checked = !!ui.hideOut;
 
 function setStatus(msg, err) { $('status').textContent = msg; $('status').className = err ? 'err' : ''; }
 
-// ---------- API ----------
-$('site').value = cfg.site || ''; $('user').value = cfg.user || ''; $('pass').value = cfg.pass || '';
-$('save').onclick = () => {
-  cfg = { ...cfg, site: $('site').value.trim().replace(/\/+$/, ''), user: $('user').value.trim(), pass: $('pass').value.trim() };
-  localStorage.setItem('qpa_cfg', JSON.stringify(cfg));
-  $('settings').open = false;
-  loadAll();
-};
-function authHeader() {
-  const bytes = new TextEncoder().encode(cfg.user + ':' + cfg.pass);
-  return 'Basic ' + btoa(String.fromCharCode(...bytes));
-}
-async function api(path) {
-  const res = await fetch(cfg.site + '/wp-json/' + path, { headers: { Authorization: authHeader() } });
-  const text = await res.text();
-  let data; try { data = JSON.parse(text); } catch { data = text; }
-  if (!res.ok) throw new Error((data && data.message) || ('HTTP ' + res.status));
-  return { data, pages: +res.headers.get('X-WP-TotalPages') || 1 };
-}
-async function getAll(path) {
-  const sep = path.includes('?') ? '&' : '?';
-  const first = await api(`${path}${sep}per_page=100&page=1`);
-  const rest = await Promise.all(Array.from({ length: first.pages - 1 }, (_, i) => api(`${path}${sep}per_page=100&page=${i + 2}`)));
-  return first.data.concat(...rest.map(r => r.data));
-}
-// run jobs with limited parallelism
-async function pool(items, n, fn) {
-  let i = 0;
-  await Promise.all(Array.from({ length: n }, async () => { while (i < items.length) { const k = i++; await fn(items[k], k); } }));
-}
-
+// ---------- data: stock.json is refreshed by GitHub every ~15 minutes ----------
 function totals(p) {
   if (p.type !== 'variable') {
     const q = p.own.manage ? (p.own.qty || 0) : (p.own.st === 'instock' ? null : 0);
@@ -130,50 +85,23 @@ function totals(p) {
   p.search = (p.name + ' ' + p.sku + ' ' + p.vars.map(v => v.sku).join(' ')).toLowerCase();
 }
 
+function ago(iso) {
+  const m = Math.round((Date.now() - new Date(iso)) / 60000);
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : new Date(iso).toLocaleString();
+}
 async function loadAll() {
-  if (!cfg.site || !cfg.user) { $('settings').open = true; setStatus('Enter your store connection first.', true); return; }
   $('reload').disabled = true;
+  setStatus(products.length ? 'Refreshing…' : 'Loading…');
   try {
-    setStatus('Loading categories…');
-    const cats = await getAll('wc/v3/products/categories?hide_empty=false');
-    categories = cats.map(c => ({ id: c.id, name: unent(c.name), parent: c.parent }));
-
-    setStatus('Loading products…');
-    const raw = await getAll('wc/v3/products?status=any&orderby=title&order=asc');
-    const old = new Map(products.map(p => [p.id, p.vars]));   // keep last-known variants while updating
-    products = raw.map(p => ({
-      id: p.id, type: p.type, name: unent(p.name), sku: p.sku || '', link: p.permalink,
-      img: (p.images && p.images[0] && p.images[0].src) || '',
-      cats: (p.categories || []).map(c => c.id),
-      status: p.status,
-      vars: p.type === 'variable' ? (old.get(p.id) || []) : [],
-      own: { qty: p.stock_quantity, manage: p.manage_stock, st: p.stock_status },
-    }));
+    const res = await fetch('stock.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const d = await res.json();
+    site = d.site; categories = d.categories; products = d.products;
     products.forEach(totals);
     fillCats(); render();
-
-    const variable = products.filter(p => p.type === 'variable');
-    let done = 0, lastDraw = Date.now();
-    await pool(variable, 10, async p => {
-      const vs = await getAll(`wc/v3/products/${p.id}/variations`);
-      p.vars = vs.map(v => ({
-        label: (v.attributes || []).map(a => a.option).join(' / ') || v.sku || ('#' + v.id),
-        qty: v.manage_stock ? (v.stock_quantity || 0) : (v.stock_status === 'instock' ? null : 0),
-        sku: v.sku || '',
-      }));
-      totals(p);
-      setStatus(`Updating variant quantities… ${++done}/${variable.length}`);
-      if (Date.now() - lastDraw > 3000) { lastDraw = Date.now(); render(); }
-    });
-
-    fillCats();
-    const when = new Date().toLocaleTimeString();
-    setStatus(`Loaded ${products.length} products · ${when}`);
-    try { localStorage.setItem('stock_cache', JSON.stringify({ site: cfg.site, when, categories, products })); } catch {}
-    render();
+    setStatus(`${products.length} products · stock updated ${ago(d.updated)}`);
   } catch (e) {
-    setStatus('Error: ' + e.message + ' — check the store connection.', true);
-    $('settings').open = true;
+    setStatus('Could not load stock data (' + e.message + '). Try again in a minute.', true);
   } finally { $('reload').disabled = false; }
 }
 
@@ -225,7 +153,7 @@ function render() {
     return `<div class="card">
       ${p.img ? `<img class="main" loading="lazy" src="${esc(p.img)}" alt="">` : `<div class="main" style="width:96px;height:128px;border-radius:8px;background:#eee"></div>`}
       <div class="info">
-        <p class="name"><a href="${esc(cfg.site)}/wp-admin/post.php?post=${p.id}&action=edit" target="_blank">${esc(p.name)}</a></p>
+        <p class="name"><a href="${esc(site)}/wp-admin/post.php?post=${p.id}&action=edit" target="_blank">${esc(p.name)}</a></p>
         <div class="meta">${p.sku ? 'SKU ' + esc(p.sku) : ''}${p.status !== 'publish' ? ' · ' + esc(p.status) : ''}</div>
         <span class="total ${cls}">${totalTxt}</span>
         <div class="vars">${vars}</div>
@@ -242,10 +170,6 @@ $('list').onclick = e => {
 };
 $('zoom').onclick = () => { $('zoom').style.display = 'none'; };
 
-try {   // show last saved data instantly, then refresh from the store
-  const c = JSON.parse(localStorage.getItem('stock_cache') || 'null');
-  if (c && c.site === cfg.site) { categories = c.categories; products = c.products; fillCats(); render(); setStatus(`Saved data from ${c.when} — updating…`); }
-} catch {}
 loadAll();
 </script>
 </body>
