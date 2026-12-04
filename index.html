@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Store Stock</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --ink:#1f2328; --mute:#6b7280; --line:#e5e7eb; --acc:#2563eb; --ok:#15803d; --low:#c2410c; --out:#b91c1c; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  header { position: sticky; top: 0; z-index: 5; background: var(--card); border-bottom: 1px solid var(--line); padding: 10px 14px; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  select, input, button { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: inherit; }
+  button { cursor: pointer; background: var(--acc); color: #fff; border-color: var(--acc); }
+  button.ghost { background: #fff; color: var(--ink); border-color: var(--line); }
+  #q { flex: 1; min-width: 140px; }
+  label.chk { display: flex; gap: 5px; align-items: center; font-size: 14px; color: var(--mute); }
+  #status { font-size: 13px; color: var(--mute); margin-top: 6px; min-height: 1em; }
+  #status.err { color: var(--out); }
+  details#settings { max-width: 1100px; margin: 12px auto 0; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+  details#settings summary { cursor: pointer; font-weight: 600; }
+  .grid-set { display: grid; gap: 8px; margin-top: 10px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+  .hint { font-size: 13px; color: var(--mute); }
+  main { max-width: 1100px; margin: 0 auto; padding: 12px; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: flex; gap: 12px; }
+  .card img.main { width: 96px; height: 128px; object-fit: cover; border-radius: 8px; background: #eee; flex-shrink: 0; cursor: zoom-in; }
+  .info { flex: 1; min-width: 0; }
+  .name { font-weight: 600; margin: 0 0 2px; word-break: break-word; }
+  .name a { color: inherit; text-decoration: none; }
+  .meta { font-size: 12px; color: var(--mute); margin-bottom: 6px; }
+  .total { display: inline-block; font-weight: 700; padding: 2px 9px; border-radius: 999px; font-size: 13px; color: #fff; background: var(--ok); margin-bottom: 6px; }
+  .total.low { background: var(--low); } .total.out { background: var(--out); }
+  .vars { display: flex; flex-wrap: wrap; gap: 5px; }
+  .v { font-size: 12px; border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; background: #fafafa; }
+  .v b { color: var(--ok); } .v.low b { color: var(--low); } .v.out { opacity: .55; } .v.out b { color: var(--out); }
+  .empty { grid-column: 1 / -1; text-align: center; color: var(--mute); padding: 40px; }
+  #zoom { position: fixed; inset: 0; background: rgba(0,0,0,.8); display: none; align-items: center; justify-content: center; z-index: 20; cursor: zoom-out; }
+  #zoom img { max-width: 94vw; max-height: 94vh; border-radius: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Store Stock <span id="count" class="hint"></span></h1>
+  <div class="bar">
+    <select id="cat"><option value="">All categories</option></select>
+    <select id="sort">
+      <option value="desc">Most available first</option>
+      <option value="asc">Least available first</option>
+      <option value="name">Name A–Z</option>
+    </select>
+    <input id="q" type="search" placeholder="Search name or SKU…">
+    <label class="chk"><input type="checkbox" id="hideOut"> Hide out of stock</label>
+    <button id="reload" class="ghost" title="Reload from store">↻ Reload</button>
+  </div>
+  <div id="status"></div>
+</header>
+
+<details id="settings">
+  <summary>Store connection</summary>
+  <div class="grid-set">
+    <input id="site" placeholder="https://yourstore.com">
+    <input id="user" placeholder="WordPress username">
+    <input id="pass" type="password" placeholder="Application password">
+    <button id="save">Save &amp; load</button>
+  </div>
+  <p class="hint">Saved only in this browser. Same login as the SHEIN Order Import page (WordPress → Users → Profile → Application Passwords).</p>
+</details>
+
+<main id="list"></main>
+<div id="zoom"><img alt=""></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const unent = s => { const d = document.createElement('textarea'); d.innerHTML = s || ''; return d.value; };
+const LOW = 2;   // 1–2 pieces shows as "low"
+
+let cfg = {};
+try { cfg = JSON.parse(localStorage.getItem('qpa_cfg') || '{}'); } catch {}
+let products = [];   // [{ id, name, sku, link, img, cats:[id], total, vars:[{label, qty, inStock}] }]
+let categories = [];
+
+const ui = JSON.parse(localStorage.getItem('stock_ui') || '{}');
+$('sort').value = ui.sort || 'desc';
+$('hideOut').checked = !!ui.hideOut;
+
+function setStatus(msg, err) { $('status').textContent = msg; $('status').className = err ? 'err' : ''; }
+
+// ---------- API ----------
+$('site').value = cfg.site || ''; $('user').value = cfg.user || ''; $('pass').value = cfg.pass || '';
+$('save').onclick = () => {
+  cfg = { ...cfg, site: $('site').value.trim().replace(/\/+$/, ''), user: $('user').value.trim(), pass: $('pass').value.trim() };
+  localStorage.setItem('qpa_cfg', JSON.stringify(cfg));
+  $('settings').open = false;
+  loadAll();
+};
+function authHeader() {
+  const bytes = new TextEncoder().encode(cfg.user + ':' + cfg.pass);
+  return 'Basic ' + btoa(String.fromCharCode(...bytes));
+}
+async function api(path) {
+  const res = await fetch(cfg.site + '/wp-json/' + path, { headers: { Authorization: authHeader() } });
+  const text = await res.text();
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  if (!res.ok) throw new Error((data && data.message) || ('HTTP ' + res.status));
+  return { data, pages: +res.headers.get('X-WP-TotalPages') || 1 };
+}
+async function getAll(path) {
+  const sep = path.includes('?') ? '&' : '?';
+  const first = await api(`${path}${sep}per_page=100&page=1`);
+  let all = first.data;
+  for (let p = 2; p <= first.pages; p++) all = all.concat((await api(`${path}${sep}per_page=100&page=${p}`)).data);
+  return all;
+}
+// run jobs with limited parallelism
+async function pool(items, n, fn) {
+  let i = 0;
+  await Promise.all(Array.from({ length: n }, async () => { while (i < items.length) { const k = i++; await fn(items[k], k); } }));
+}
+
+async function loadAll() {
+  if (!cfg.site || !cfg.user) { $('settings').open = true; setStatus('Enter your store connection first.', true); return; }
+  $('reload').disabled = true;
+  try {
+    setStatus('Loading categories…');
+    const cats = await getAll('wc/v3/products/categories?hide_empty=false');
+    categories = cats.map(c => ({ id: c.id, name: unent(c.name), parent: c.parent }));
+
+    setStatus('Loading products…');
+    const raw = await getAll('wc/v3/products?status=any&orderby=title&order=asc');
+    products = raw.map(p => ({
+      id: p.id, type: p.type, name: unent(p.name), sku: p.sku || '', link: p.permalink,
+      img: (p.images && p.images[0] && p.images[0].src) || '',
+      cats: (p.categories || []).map(c => c.id),
+      status: p.status,
+      vars: [], total: 0,
+      own: { qty: p.stock_quantity, manage: p.manage_stock, st: p.stock_status },
+    }));
+
+    const variable = products.filter(p => p.type === 'variable');
+    let done = 0;
+    await pool(variable, 6, async p => {
+      const vs = await getAll(`wc/v3/products/${p.id}/variations`);
+      p.vars = vs.map(v => ({
+        label: (v.attributes || []).map(a => a.option).join(' / ') || v.sku || ('#' + v.id),
+        qty: v.manage_stock ? (v.stock_quantity || 0) : (v.stock_status === 'instock' ? null : 0),
+        sku: v.sku || '',
+      }));
+      setStatus(`Loading variants… ${++done}/${variable.length}`);
+    });
+
+    for (const p of products) {
+      if (p.type !== 'variable') {
+        const q = p.own.manage ? (p.own.qty || 0) : (p.own.st === 'instock' ? null : 0);
+        p.vars = [];
+        p.total = q ?? 0;
+        p.untracked = q === null;
+      } else {
+        p.total = p.vars.reduce((n, v) => n + Math.max(0, v.qty || 0), 0);
+        p.untracked = p.vars.some(v => v.qty === null);
+      }
+      p.search = (p.name + ' ' + p.sku + ' ' + p.vars.map(v => v.sku).join(' ')).toLowerCase();
+    }
+
+    fillCats();
+    setStatus(`Loaded ${products.length} products · ${new Date().toLocaleTimeString()}`);
+    render();
+  } catch (e) {
+    setStatus('Error: ' + e.message + ' — check the store connection.', true);
+    $('settings').open = true;
+  } finally { $('reload').disabled = false; }
+}
+
+// ---------- UI ----------
+function catChildren(id) {   // a category plus all of its sub-categories
+  const out = new Set([id]);
+  let grew = true;
+  while (grew) { grew = false; for (const c of categories) if (out.has(c.parent) && !out.has(c.id)) { out.add(c.id); grew = true; } }
+  return out;
+}
+function fillCats() {
+  const count = id => { const set = catChildren(id); return products.filter(p => p.cats.some(c => set.has(c))).length; };
+  const byParent = {};
+  categories.forEach(c => (byParent[c.parent] ||= []).push(c));
+  const opts = [];
+  const walk = (parent, depth) => (byParent[parent] || []).sort((a, b) => a.name.localeCompare(b.name)).forEach(c => {
+    const n = count(c.id);
+    if (n) opts.push(`<option value="${c.id}">${'— '.repeat(depth)}${esc(c.name)} (${n})</option>`);
+    walk(c.id, depth + 1);
+  });
+  walk(0, 0);
+  const keep = $('cat').value || ui.cat || '';
+  $('cat').innerHTML = `<option value="">All categories (${products.length})</option>` + opts.join('');
+  $('cat').value = [...$('cat').options].some(o => o.value === keep) ? keep : '';
+}
+
+function render() {
+  const cat = $('cat').value, sort = $('sort').value, q = $('q').value.trim().toLowerCase(), hideOut = $('hideOut').checked;
+  localStorage.setItem('stock_ui', JSON.stringify({ cat, sort, hideOut }));
+  const set = cat ? catChildren(+cat) : null;
+  let list = products.filter(p =>
+    (!set || p.cats.some(c => set.has(c))) &&
+    (!q || p.search.includes(q)) &&
+    (!hideOut || p.total > 0 || p.untracked));
+  if (sort === 'name') list.sort((a, b) => a.name.localeCompare(b.name));
+  else list.sort((a, b) => sort === 'desc' ? b.total - a.total : a.total - b.total);
+
+  const pieces = list.reduce((n, p) => n + p.total, 0);
+  $('count').textContent = products.length ? `· ${list.length} products · ${pieces} pieces` : '';
+
+  if (!list.length) { $('list').innerHTML = `<div class="empty">${products.length ? 'No products match.' : 'Nothing loaded yet.'}</div>`; return; }
+  $('list').innerHTML = list.map(p => {
+    const cls = p.total === 0 && !p.untracked ? 'out' : p.total <= LOW && !p.untracked ? 'low' : '';
+    const totalTxt = p.untracked && !p.total ? 'In stock (not tracked)' : `${p.total} pcs`;
+    const vars = p.vars.slice().sort((a, b) => (b.qty ?? 1e9) - (a.qty ?? 1e9)).map(v => {
+      const vc = v.qty === 0 ? 'out' : v.qty !== null && v.qty <= LOW ? 'low' : '';
+      return `<span class="v ${vc}">${esc(v.label)}: <b>${v.qty === null ? '✓' : v.qty}</b></span>`;
+    }).join('');
+    return `<div class="card">
+      ${p.img ? `<img class="main" loading="lazy" src="${esc(p.img)}" alt="">` : `<div class="main" style="width:96px;height:128px;border-radius:8px;background:#eee"></div>`}
+      <div class="info">
+        <p class="name"><a href="${esc(cfg.site)}/wp-admin/post.php?post=${p.id}&action=edit" target="_blank">${esc(p.name)}</a></p>
+        <div class="meta">${p.sku ? 'SKU ' + esc(p.sku) : ''}${p.status !== 'publish' ? ' · ' + esc(p.status) : ''}</div>
+        <span class="total ${cls}">${totalTxt}</span>
+        <div class="vars">${vars}</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+$('cat').onchange = $('sort').onchange = $('hideOut').onchange = render;
+$('q').oninput = render;
+$('reload').onclick = loadAll;
+$('list').onclick = e => {
+  if (e.target.matches('img.main')) { $('zoom').querySelector('img').src = e.target.src; $('zoom').style.display = 'flex'; }
+};
+$('zoom').onclick = () => { $('zoom').style.display = 'none'; };
+
+loadAll();
+</script>
+</body>
+</html>
