@@ -119,6 +119,18 @@ async function pool(items, n, fn) {
   await Promise.all(Array.from({ length: n }, async () => { while (i < items.length) { const k = i++; await fn(items[k], k); } }));
 }
 
+function totals(p) {
+  if (p.type !== 'variable') {
+    const q = p.own.manage ? (p.own.qty || 0) : (p.own.st === 'instock' ? null : 0);
+    p.total = q ?? 0;
+    p.untracked = q === null;
+  } else {
+    p.total = p.vars.reduce((n, v) => n + Math.max(0, v.qty || 0), 0);
+    p.untracked = p.vars.some(v => v.qty === null);
+  }
+  p.search = (p.name + ' ' + p.sku + ' ' + p.vars.map(v => v.sku).join(' ')).toLowerCase();
+}
+
 async function loadAll() {
   if (!cfg.site || !cfg.user) { $('settings').open = true; setStatus('Enter your store connection first.', true); return; }
   $('reload').disabled = true;
@@ -129,42 +141,36 @@ async function loadAll() {
 
     setStatus('Loading products…');
     const raw = await getAll('wc/v3/products?status=any&orderby=title&order=asc');
+    const old = new Map(products.map(p => [p.id, p.vars]));   // keep last-known variants while updating
     products = raw.map(p => ({
       id: p.id, type: p.type, name: unent(p.name), sku: p.sku || '', link: p.permalink,
       img: (p.images && p.images[0] && p.images[0].src) || '',
       cats: (p.categories || []).map(c => c.id),
       status: p.status,
-      vars: [], total: 0,
+      vars: p.type === 'variable' ? (old.get(p.id) || []) : [],
       own: { qty: p.stock_quantity, manage: p.manage_stock, st: p.stock_status },
     }));
+    products.forEach(totals);
+    fillCats(); render();
 
     const variable = products.filter(p => p.type === 'variable');
-    let done = 0;
-    await pool(variable, 6, async p => {
+    let done = 0, lastDraw = Date.now();
+    await pool(variable, 10, async p => {
       const vs = await getAll(`wc/v3/products/${p.id}/variations`);
       p.vars = vs.map(v => ({
         label: (v.attributes || []).map(a => a.option).join(' / ') || v.sku || ('#' + v.id),
         qty: v.manage_stock ? (v.stock_quantity || 0) : (v.stock_status === 'instock' ? null : 0),
         sku: v.sku || '',
       }));
-      setStatus(`Loading variants… ${++done}/${variable.length}`);
+      totals(p);
+      setStatus(`Updating variant quantities… ${++done}/${variable.length}`);
+      if (Date.now() - lastDraw > 3000) { lastDraw = Date.now(); render(); }
     });
 
-    for (const p of products) {
-      if (p.type !== 'variable') {
-        const q = p.own.manage ? (p.own.qty || 0) : (p.own.st === 'instock' ? null : 0);
-        p.vars = [];
-        p.total = q ?? 0;
-        p.untracked = q === null;
-      } else {
-        p.total = p.vars.reduce((n, v) => n + Math.max(0, v.qty || 0), 0);
-        p.untracked = p.vars.some(v => v.qty === null);
-      }
-      p.search = (p.name + ' ' + p.sku + ' ' + p.vars.map(v => v.sku).join(' ')).toLowerCase();
-    }
-
     fillCats();
-    setStatus(`Loaded ${products.length} products · ${new Date().toLocaleTimeString()}`);
+    const when = new Date().toLocaleTimeString();
+    setStatus(`Loaded ${products.length} products · ${when}`);
+    try { localStorage.setItem('stock_cache', JSON.stringify({ site: cfg.site, when, categories, products })); } catch {}
     render();
   } catch (e) {
     setStatus('Error: ' + e.message + ' — check the store connection.', true);
@@ -211,10 +217,10 @@ function render() {
 
   if (!list.length) { $('list').innerHTML = `<div class="empty">${products.length ? 'No products match.' : 'Nothing loaded yet.'}</div>`; return; }
   $('list').innerHTML = list.map(p => {
-    const cls = p.total === 0 && !p.untracked ? 'out' : p.total <= LOW && !p.untracked ? 'low' : '';
+    const cls = p.total <= 0 && !p.untracked ? 'out' : p.total <= LOW && !p.untracked ? 'low' : '';
     const totalTxt = p.untracked && !p.total ? 'In stock (not tracked)' : `${p.total} pcs`;
     const vars = p.vars.slice().sort((a, b) => (b.qty ?? 1e9) - (a.qty ?? 1e9)).map(v => {
-      const vc = v.qty === 0 ? 'out' : v.qty !== null && v.qty <= LOW ? 'low' : '';
+      const vc = v.qty !== null && v.qty <= 0 ? 'out' : v.qty !== null && v.qty <= LOW ? 'low' : '';
       return `<span class="v ${vc}">${esc(v.label)}: <b>${v.qty === null ? '✓' : v.qty}</b></span>`;
     }).join('');
     return `<div class="card">
@@ -237,6 +243,10 @@ $('list').onclick = e => {
 };
 $('zoom').onclick = () => { $('zoom').style.display = 'none'; };
 
+try {   // show last saved data instantly, then refresh from the store
+  const c = JSON.parse(localStorage.getItem('stock_cache') || 'null');
+  if (c && c.site === cfg.site) { categories = c.categories; products = c.products; fillCats(); render(); setStatus(`Saved data from ${c.when} — updating…`); }
+} catch {}
 loadAll();
 </script>
 </body>
