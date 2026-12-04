@@ -109,9 +109,8 @@ async function api(path) {
 async function getAll(path) {
   const sep = path.includes('?') ? '&' : '?';
   const first = await api(`${path}${sep}per_page=100&page=1`);
-  let all = first.data;
-  for (let p = 2; p <= first.pages; p++) all = all.concat((await api(`${path}${sep}per_page=100&page=${p}`)).data);
-  return all;
+  const rest = await Promise.all(Array.from({ length: first.pages - 1 }, (_, i) => api(`${path}${sep}per_page=100&page=${i + 2}`)));
+  return first.data.concat(...rest.map(r => r.data));
 }
 // run jobs with limited parallelism
 async function pool(items, n, fn) {
