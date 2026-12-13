@@ -33,7 +33,8 @@ jobs:
           WOOCOMMERCE: ${{ secrets.WOOCOMMERCE }}
         run: |
           mkdir -p site
-          cp index.html site/
+          cp index.html shein.html site/
+          cp -r img site/
           node scripts/fetch-stock.mjs site/stock.json
       - uses: actions/upload-pages-artifact@v3
         with:
